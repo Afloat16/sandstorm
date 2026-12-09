@@ -1,0 +1,158 @@
+name: Validate network save completion
+
+on:
+  push:
+    branches: [validate/network-save-completion-507-20261209]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE_SHA: 73226fd96be547de5d4852049e2d22d8ee6b6de3
+  SOURCE_TREE: 771480b60158426e8dd08ac43c7ab40df6f62226
+  OLD_HEAD: f7ea6859de6dc582b9159abc77ff72ad6a6e00cd
+
+jobs:
+  regression-before:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/console/package-lock.json
+      - name: Install unchanged console dependencies
+        working-directory: web/console
+        run: npm ci
+      - name: Restore only the prior Network implementation
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$OLD_HEAD"
+          git show "$OLD_HEAD:web/console/src/dialogs/Network.tsx" > web/console/src/dialogs/Network.tsx
+          test "$(git diff --name-only)" = "web/console/src/dialogs/Network.tsx"
+      - name: Verify both actual regressions against the old implementation
+        working-directory: web/console
+        run: |
+          set +e
+          npm test -- src/dialogs/dialogRequests.test.tsx src/pages/listRequests.test.tsx --reporter=json --outputFile="$RUNNER_TEMP/before.json" > "$RUNNER_TEMP/before.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/before.log"
+          test "$result" -eq 1
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = json.loads((Path(os.environ["RUNNER_TEMP"]) / "before.json").read_text())
+          assert result["numTotalTests"] == 17, result
+          assert result["numPassedTests"] == 15, result
+          assert result["numFailedTests"] == 2, result
+          failures = [test for suite in result["testResults"] for test in suite["assertionResults"] if test["status"] == "failed"]
+          expected = {
+              "preserves completion without changing a newer network target (success=true)",
+              "refreshes the sandbox defaults when a network save finishes after closing",
+          }
+          assert {test["fullName"].strip() for test in failures} == expected, failures
+          assert all("AssertionError" in "\n".join(test["failureMessages"]) for test in failures), failures
+          print(json.dumps({"old": os.environ["OLD_HEAD"], "failed": 2, "passed_controls": 15,
+                            "failure_names": sorted(expected)}))
+          PY
+      - name: Preserve baseline receipt
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: network-save-before
+          path: |
+            ${{ runner.temp }}/before.json
+            ${{ runner.temp }}/before.log
+          if-no-files-found: error
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact candidate, author, signoff and three-file scope
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          assert git("rev-parse", "HEAD") == os.environ["SOURCE_SHA"]
+          assert git("rev-parse", "HEAD^{tree}") == os.environ["SOURCE_TREE"]
+          assert git("rev-parse", "HEAD^") == os.environ["OLD_HEAD"]
+          assert git("show", "-s", "--format=%an <%ae>") == "Afloat <ShuffleMonkey@163.com>"
+          assert "Signed-off-by: Afloat <ShuffleMonkey@163.com>" in git("show", "-s", "--format=%B")
+          assert git("diff", "--name-only", "HEAD^", "HEAD").splitlines() == [
+              "web/console/src/dialogs/Network.tsx",
+              "web/console/src/dialogs/dialogRequests.test.tsx",
+              "web/console/src/pages/listRequests.test.tsx",
+          ]
+          print("Exact source, parent, author, signoff and three-file scope verified")
+          PY
+          git diff --check HEAD^ HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/console/package-lock.json
+      - name: build the console
+        working-directory: web/console
+        run: npm ci && npm run build
+      - name: Verify current dialog and real Sandboxes behavior
+        working-directory: web/console
+        run: |
+          npm test -- src/dialogs/dialogRequests.test.tsx src/pages/listRequests.test.tsx --reporter=json --outputFile="$RUNNER_TEMP/after.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = json.loads((Path(os.environ["RUNNER_TEMP"]) / "after.json").read_text())
+          assert result["numTotalTests"] == result["numPassedTests"] == 17, result
+          assert result["numFailedTests"] == 0, result
+          print("Current source: all 17 dialog/list-request tests passed")
+          PY
+      - name: test the console
+        working-directory: web/console
+        run: npm test
+      - name: test the installer's backend choice
+        run: sh packaging/tests/install_backend.sh
+      - name: test fleet script HTTP errors
+        run: python3 scripts/tests/test_fleet_http.py
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: cargo build
+        run: cargo build --all
+      - name: cargo test
+        run: cargo test --all
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+      - name: Preserve current regression receipt
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: network-save-after
+          path: ${{ runner.temp }}/after.json
+          if-no-files-found: error

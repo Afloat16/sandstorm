@@ -1,0 +1,213 @@
+name: Validate merged stream EOF
+
+on:
+  push:
+    branches: [validate/stream-eof-520-20261209]
+
+# Least privilege: both jobs only check out and test, so the default token
+# -- which can carry write scope -- is more than they need. CodeQL's
+# actions/missing-workflow-permissions flagged every job here.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE_SHA: 9d94ba759a23c3748518983d59ddb4127d5153dc
+  SOURCE_TREE: 5af053b169c464c194f4caed73ebed8b6a831846
+  DEV_SHA: 47f013b20230957bab6e7c19c831fa9c27b5a209
+  OLD_HEAD: 83897d3de7a9aca694d0ecba18430522af1556a8
+
+jobs:
+  source-identity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+      - name: Verify exact merge source and retained EOF regression
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          assert git("rev-parse", "HEAD") == os.environ["SOURCE_SHA"]
+          assert git("rev-parse", "HEAD^{tree}") == os.environ["SOURCE_TREE"]
+          assert git("show", "-s", "--format=%P", "HEAD").split() == [os.environ["OLD_HEAD"], os.environ["DEV_SHA"]]
+          assert git("diff", "--numstat", os.environ["DEV_SHA"], "HEAD").splitlines() == [
+              "9\t0\trootfs-init/sandstorm-agent.py",
+              "28\t0\trootfs-init/tests/test_agent_stream.py",
+          ]
+          assert git("show", "-s", "--format=%an <%ae>", "HEAD") == "Afloat <ShuffleMonkey@163.com>"
+          assert "Signed-off-by: Afloat <ShuffleMonkey@163.com>" in git("show", "-s", "--format=%B", "HEAD")
+
+          path = "rootfs-init/tests/test_agent_stream.py"
+          def retained_eof_test(ref):
+              source = git("show", ref + ":" + path)
+              start = source.index("    def test_explicit_stdin_close_allows_a_command_to_finish_its_input(self):\n")
+              end = source.index("    def test_partial_input_does_not_hold_an_exited_process_open(self):\n", start)
+              return source[start:end]
+
+          assert retained_eof_test("HEAD") == retained_eof_test(os.environ["OLD_HEAD"])
+          print(json.dumps({"source": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"],
+                            "parents": [os.environ["OLD_HEAD"], os.environ["DEV_SHA"]],
+                            "production_added_lines": 9, "test_added_lines": 28,
+                            "original_eof_regression_retained": True}))
+          PY
+          git diff --check "$DEV_SHA" HEAD
+
+  rust:
+    needs: source-identity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # The console is a TypeScript + React app (web/console) that build.rs
+      # embeds into sandstormd. Built first, so every binary below carries it;
+      # this also type-checks it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/console/package-lock.json
+      - name: build the console
+        working-directory: web/console
+        run: npm ci && npm run build
+      - name: test the console
+        working-directory: web/console
+        run: npm test
+      - name: test the installer's backend choice
+        run: sh packaging/tests/install_backend.sh
+      - name: test fleet script HTTP errors
+        run: python3 scripts/tests/test_fleet_http.py
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: cargo build
+        run: cargo build --all
+      - name: cargo test
+        run: cargo test --all
+
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+  agent-python:
+    needs: source-identity
+    # sandstorm-agent.py unit + stream tests. sandstorm-agent runs as PID 1 inside
+    # guest VMs; these exercise the pure-Python protocol logic (container-env
+    # PATH handling, BufferedLineReader coalesced-frame handling, stream
+    # lifecycle + process-group descendant cleanup) with no sandbox runtime.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Complete existing agent suite including the original CI pair
+        working-directory: rootfs-init
+        run: |
+          python tests/test_agent_env.py
+          python tests/test_agent_stream.py
+          python tests/test_agent_app.py
+          python tests/test_agent_app_cwd.py
+          python tests/test_agent_process_cleanup.py
+          python tests/test_agent_short_writes.py
+          python tests/test_agent_warmup_start.py
+
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+  sdk-python:
+    needs: source-identity
+    # SDK unit tests that need no sandbox runtime/daemon — Sandbox and
+    # Controller against an in-process stand-in for the master.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: install + pytest
+        working-directory: sdk/python
+        run: |
+          python -m pip install --quiet pytest
+          python -m pip install --quiet -e .
+          python -m pytest tests/ -q
+
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+  mcp-python:
+    needs: source-identity
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mcp:
+          - 'mcp==1.2.0'
+          # Deliberately tracks the latest compatible 1.x as an early warning.
+          - 'mcp>=1.2,<2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      # setup-uv stopped publishing floating major tags after v7, so this
+      # one is pinned to an exact release while the rest track majors.
+      - uses: astral-sh/setup-uv@v9.0.0
+      - name: stdio handshake and unit tests
+        env:
+          MCP: ${{ matrix.mcp }}
+        run: |
+          pins=()
+          # mcp 1.2.0 imports pydantic._internal._typing_extra.eval_type_backport,
+          # which pydantic 2.14.0 (2026-10-08) removed. Hold pydantic back on the
+          # floor leg only, so the tracking leg still surfaces real breakage.
+          if [[ "$MCP" == "mcp==1.2.0" ]]; then
+            pins+=(--with 'pydantic<2.14')
+          fi
+          uv run --isolated --no-project \
+            --with-editable ./sdk/mcp \
+            --with anyio \
+            --with pytest \
+            --with "$MCP" "${pins[@]}" \
+            pytest -q sdk/mcp/tests
+
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code

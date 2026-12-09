@@ -1,0 +1,124 @@
+name: Verify stdin EOF agent and host baseline
+
+on:
+  push:
+    branches: [validate/stream-eof-agent-520-20261209]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE_SHA: 9d94ba759a23c3748518983d59ddb4127d5153dc
+  SOURCE_TREE: 5af053b169c464c194f4caed73ebed8b6a831846
+  DEV_SHA: 47f013b20230957bab6e7c19c831fa9c27b5a209
+
+jobs:
+  agent-and-baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --check "$DEV_SHA" HEAD
+      - name: Run the unmodified required agent CI commands
+        working-directory: rootfs-init
+        run: |
+          python tests/test_agent_env.py 2>&1 | tee "$RUNNER_TEMP/required-agent-env.txt"
+          python tests/test_agent_stream.py 2>&1 | tee "$RUNNER_TEMP/required-agent-stream.txt"
+      - name: Compare the extra app-cwd test on dev and candidate in the same host
+        run: |
+          python - <<'PY'
+          import ast
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+
+          root = Path.cwd()
+          baseline = Path(tempfile.mkdtemp(prefix="sandstorm-dev-", dir=os.environ["RUNNER_TEMP"]))
+          subprocess.run(["git", "worktree", "add", "--detach", str(baseline), os.environ["DEV_SHA"]], check=True)
+          try:
+              test_path = Path("rootfs-init/tests/test_agent_app_cwd.py")
+              source_path = Path("rootfs-init/sandstorm-agent.py")
+              test = (root / test_path).read_bytes()
+              assert test == (baseline / test_path).read_bytes()
+              def function_source(directory):
+                  source = (directory / source_path).read_text()
+                  node = next(node for node in ast.parse(source).body
+                              if isinstance(node, ast.FunctionDef) and node.name == "_start_app")
+                  return ast.get_source_segment(source, node)
+              assert function_source(root) == function_source(baseline)
+
+              console = Path("/dev/console")
+              console_info = {"exists": console.exists(), "writable": os.access(console, os.W_OK)}
+              if console.exists():
+                  info = console.stat()
+                  console_info.update(mode=oct(stat.S_IMODE(info.st_mode)), uid=info.st_uid, gid=info.st_gid)
+              results = {}
+              for name, directory in (("dev", baseline), ("candidate", root)):
+                  result = subprocess.run(
+                      [sys.executable, str(test_path)],
+                      cwd=directory, text=True, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT, timeout=30
+                  )
+                  (Path(os.environ["RUNNER_TEMP"]) / ("app-cwd-" + name + ".txt")).write_text(result.stdout)
+                  print(name + " app-cwd output:\n" + result.stdout)
+                  results[name] = {"returncode": result.returncode, "output": result.stdout}
+              assert results["dev"]["returncode"] == results["candidate"]["returncode"]
+              for result in results.values():
+                  assert "Ran 2 tests" in result["output"]
+                  if result["returncode"] == 0:
+                      assert "\nOK\n" in result["output"]
+                  else:
+                      assert result["returncode"] == 1
+                      assert "FAILED (failures=1)" in result["output"]
+                      assert "FAIL: test_relative_path_starts_the_program_in_its_own_directory" in result["output"]
+                      assert "Permission denied" in result["output"]
+              receipt = {
+                  "source": os.environ["SOURCE_SHA"], "dev": os.environ["DEV_SHA"],
+                  "python": sys.version, "uid": os.getuid(), "gid": os.getgid(),
+                  "console": console_info, "temporary_directory": tempfile.gettempdir(),
+                  "test_sha256": hashlib.sha256(test).hexdigest(),
+                  "test_unchanged": True, "start_app_unchanged": True,
+                  "dev_returncode": results["dev"]["returncode"],
+                  "candidate_returncode": results["candidate"]["returncode"],
+                  "same_existing_behavior": True,
+              }
+              print(json.dumps(receipt))
+              (Path(os.environ["RUNNER_TEMP"]) / "app-cwd-host-baseline.json").write_text(json.dumps(receipt, indent=2))
+          finally:
+              subprocess.run(["git", "worktree", "remove", "--force", str(baseline)], cwd=root, check=True)
+          PY
+      - name: Verify final immutable source and index
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stdin-eof-agent-and-host-baseline
+          path: |
+            ${{ runner.temp }}/required-agent-env.txt
+            ${{ runner.temp }}/required-agent-stream.txt
+            ${{ runner.temp }}/app-cwd-dev.txt
+            ${{ runner.temp }}/app-cwd-candidate.txt
+            ${{ runner.temp }}/app-cwd-host-baseline.json

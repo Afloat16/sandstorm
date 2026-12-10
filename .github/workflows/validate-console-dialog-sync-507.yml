@@ -1,0 +1,216 @@
+name: Validate console dialog sync 507
+
+on:
+  push:
+    branches: ['validate/console-dialog-sync-507-20261210']
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact merge and unchanged PR sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          test "$(git show -s --format=%P HEAD)" = '73226fd96be547de5d4852049e2d22d8ee6b6de3 47f013b20230957bab6e7c19c831fa9c27b5a209'
+          test "$(git diff --name-only '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD | wc -l)" -eq 5
+          git diff --exit-code '73226fd96be547de5d4852049e2d22d8ee6b6de3' HEAD -- web/console/src/dialogs/FromImage.tsx web/console/src/dialogs/Network.tsx web/console/src/dialogs/SwitchBackend.tsx web/console/src/dialogs/dialogRequests.test.tsx web/console/src/pages/listRequests.test.tsx
+          git diff --check '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD
+          git status --porcelain --untracked-files=no | tee /tmp/initial-status
+          test ! -s /tmp/initial-status
+          git show -s --format='Candidate %H%nTree %T%nParents %P' HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # The console is a TypeScript + React app (web/console) that build.rs
+      # embeds into sandstormd. Built first, so every binary below carries it;
+      # this also type-checks it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/console/package-lock.json
+      - name: build the console
+        working-directory: web/console
+        run: npm ci && npm run build
+      - name: Test dialog lifetime and list completion cases
+        working-directory: web/console
+        run: npm test -- src/dialogs/dialogRequests.test.tsx src/pages/listRequests.test.tsx
+      - name: test the console
+        working-directory: web/console
+        run: npm test
+      - name: test the installer's backend choice
+        run: sh packaging/tests/install_backend.sh
+      - name: test fleet script HTTP errors
+        run: python3 scripts/tests/test_fleet_http.py
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: cargo build
+        run: cargo build --all
+      - name: cargo test
+        run: cargo test --all
+      - name: Confirm source identity after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
+
+  agent-python:
+    # sandstorm-agent.py unit + stream tests. sandstorm-agent runs as PID 1 inside
+    # guest VMs; these exercise the pure-Python protocol logic (container-env
+    # PATH handling, BufferedLineReader coalesced-frame handling, stream
+    # lifecycle + process-group descendant cleanup) with no sandbox runtime.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact merge and unchanged PR sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          test "$(git show -s --format=%P HEAD)" = '73226fd96be547de5d4852049e2d22d8ee6b6de3 47f013b20230957bab6e7c19c831fa9c27b5a209'
+          test "$(git diff --name-only '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD | wc -l)" -eq 5
+          git diff --exit-code '73226fd96be547de5d4852049e2d22d8ee6b6de3' HEAD -- web/console/src/dialogs/FromImage.tsx web/console/src/dialogs/Network.tsx web/console/src/dialogs/SwitchBackend.tsx web/console/src/dialogs/dialogRequests.test.tsx web/console/src/pages/listRequests.test.tsx
+          git diff --check '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD
+          git status --porcelain --untracked-files=no | tee /tmp/initial-status
+          test ! -s /tmp/initial-status
+          git show -s --format='Candidate %H%nTree %T%nParents %P' HEAD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: agent env + stream tests
+        working-directory: rootfs-init
+        run: |
+          python tests/test_agent_env.py
+          python tests/test_agent_stream.py
+      - name: Confirm source identity after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
+
+  sdk-python:
+    # SDK unit tests that need no sandbox runtime/daemon — Sandbox and
+    # Controller against an in-process stand-in for the master.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact merge and unchanged PR sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          test "$(git show -s --format=%P HEAD)" = '73226fd96be547de5d4852049e2d22d8ee6b6de3 47f013b20230957bab6e7c19c831fa9c27b5a209'
+          test "$(git diff --name-only '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD | wc -l)" -eq 5
+          git diff --exit-code '73226fd96be547de5d4852049e2d22d8ee6b6de3' HEAD -- web/console/src/dialogs/FromImage.tsx web/console/src/dialogs/Network.tsx web/console/src/dialogs/SwitchBackend.tsx web/console/src/dialogs/dialogRequests.test.tsx web/console/src/pages/listRequests.test.tsx
+          git diff --check '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD
+          git status --porcelain --untracked-files=no | tee /tmp/initial-status
+          test ! -s /tmp/initial-status
+          git show -s --format='Candidate %H%nTree %T%nParents %P' HEAD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: install + pytest
+        working-directory: sdk/python
+        run: |
+          python -m pip install --quiet pytest
+          python -m pip install --quiet -e .
+          python -m pytest tests/ -q
+      - name: Confirm source identity after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
+
+  mcp-python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mcp:
+          - 'mcp==1.2.0'
+          # Deliberately tracks the latest compatible 1.x as an early warning.
+          - 'mcp>=1.2,<2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact merge and unchanged PR sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          test "$(git show -s --format=%P HEAD)" = '73226fd96be547de5d4852049e2d22d8ee6b6de3 47f013b20230957bab6e7c19c831fa9c27b5a209'
+          test "$(git diff --name-only '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD | wc -l)" -eq 5
+          git diff --exit-code '73226fd96be547de5d4852049e2d22d8ee6b6de3' HEAD -- web/console/src/dialogs/FromImage.tsx web/console/src/dialogs/Network.tsx web/console/src/dialogs/SwitchBackend.tsx web/console/src/dialogs/dialogRequests.test.tsx web/console/src/pages/listRequests.test.tsx
+          git diff --check '47f013b20230957bab6e7c19c831fa9c27b5a209' HEAD
+          git status --porcelain --untracked-files=no | tee /tmp/initial-status
+          test ! -s /tmp/initial-status
+          git show -s --format='Candidate %H%nTree %T%nParents %P' HEAD
+      # setup-uv stopped publishing floating major tags after v7, so this
+      # one is pinned to an exact release while the rest track majors.
+      - uses: astral-sh/setup-uv@v9.0.0
+      - name: stdio handshake and unit tests
+        env:
+          MCP: ${{ matrix.mcp }}
+        run: |
+          pins=()
+          # mcp 1.2.0 imports pydantic._internal._typing_extra.eval_type_backport,
+          # which pydantic 2.14.0 (2026-10-08) removed. Hold pydantic back on the
+          # floor leg only, so the tracking leg still surfaces real breakage.
+          if [[ "$MCP" == "mcp==1.2.0" ]]; then
+            pins+=(--with 'pydantic<2.14')
+          fi
+          uv run --isolated --no-project \
+            --with-editable ./sdk/mcp \
+            --with anyio \
+            --with pytest \
+            --with "$MCP" "${pins[@]}" \
+            pytest -q sdk/mcp/tests
+      - name: Confirm source identity after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '25a35f65b20e91e029fcb3f714a0e1afb5d5df1e'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'ad39fa221aa1a652b9fd0d44a93e280e4efc54f9'
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
